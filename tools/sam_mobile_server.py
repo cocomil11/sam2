@@ -12,11 +12,14 @@ Usage:
 
 import argparse
 import base64
+import gzip
 import io
 import json
 import logging
 import os
 import shutil
+import socket
+import subprocess
 import threading
 import time
 from datetime import datetime
@@ -124,6 +127,17 @@ def parse_args() -> argparse.Namespace:
         default=0.6,
         help="Overlay opacity for masks in [0, 1] (default: 0.6).",
     )
+    parser.add_argument(
+        "--mask-downscale",
+        type=int,
+        default=2,
+        help="Downscale masks by this factor before encoding (1=no downscale, 2=half size, 4=quarter size). Higher = faster but lower resolution (default: 2).",
+    )
+    parser.add_argument(
+        "--no-mask-compress",
+        action="store_true",
+        help="Disable gzip compression of masks (faster encoding but larger payload).",
+    )
     return parser.parse_args()
 
 
@@ -220,6 +234,7 @@ def mask_logits_to_binary_masks(
     mask_logits: torch.Tensor,
     threshold: float = 0.5,
     frame_shape: Optional[Tuple[int, int]] = None,
+    downscale_factor: int = 1,
 ) -> List[Optional[np.ndarray]]:
     """Convert mask logits to binary masks (0/1 numpy arrays).
     
@@ -227,6 +242,7 @@ def mask_logits_to_binary_masks(
         mask_logits: Tensor of shape (num_obj, H, W) or similar
         threshold: Threshold for binarization
         frame_shape: Optional (height, width) to resize masks to match frame dimensions
+        downscale_factor: Downscale masks by this factor (1=no downscale, 2=half size, 4=quarter size)
     
     Returns:
         List of binary masks (numpy arrays of 0s and 1s), one per object
@@ -235,23 +251,39 @@ def mask_logits_to_binary_masks(
         return []
     
     try:
-        mask_probs = format_masks(mask_logits).detach().cpu().numpy()
-        binary_masks = []
+        # Process on GPU first, then move to CPU once
+        mask_probs = format_masks(mask_logits)
         
-        for i in range(mask_probs.shape[0]):
-            mask = mask_probs[i] > threshold
+        # Binarize on GPU (faster)
+        binary_tensor = (mask_probs > threshold).to(torch.uint8)
+        
+        # Calculate target shape with downscaling
+        if frame_shape is not None:
+            h, w = frame_shape
+            target_h = h // downscale_factor
+            target_w = w // downscale_factor
+        else:
+            # Use original mask dimensions if frame_shape not provided
+            target_h = binary_tensor.shape[1] // downscale_factor if downscale_factor > 1 else binary_tensor.shape[1]
+            target_w = binary_tensor.shape[2] // downscale_factor if downscale_factor > 1 else binary_tensor.shape[2]
+        
+        # Batch resize on GPU if possible, otherwise batch on CPU
+        binary_masks = []
+        for i in range(binary_tensor.shape[0]):
+            mask = binary_tensor[i].detach().cpu().numpy()
             
-            # Resize to frame shape if needed
+            # Resize if needed (batch resize would be faster but cv2 doesn't support it well)
             if frame_shape is not None:
                 h, w = frame_shape
-                if mask.shape[0] != h or mask.shape[1] != w:
+                if mask.shape[0] != target_h or mask.shape[1] != target_w:
+                    # Resize to downscaled target size
                     mask = cv2.resize(
-                        mask.astype(np.uint8),
-                        (w, h),
+                        mask,
+                        (target_w, target_h),
                         interpolation=cv2.INTER_NEAREST
-                    ).astype(bool)
+                    )
             
-            binary_masks.append(mask.astype(np.uint8))  # Convert to uint8 (0 or 1)
+            binary_masks.append(mask)
         
         return binary_masks
     except Exception as e:
@@ -259,22 +291,28 @@ def mask_logits_to_binary_masks(
         return []
 
 
-def encode_binary_mask(mask: Optional[np.ndarray]) -> Optional[str]:
+def encode_binary_mask(mask: Optional[np.ndarray], compress: bool = True) -> Optional[str]:
     """Encode binary mask to base64 string for JSON transmission.
     
     Args:
         mask: Binary mask as numpy array (0s and 1s) or None
+        compress: If True, compress mask with gzip before base64 encoding (much smaller)
     
     Returns:
-        Base64-encoded string of the mask data, or None if mask is None/empty
+        Base64-encoded string of the mask data (compressed if compress=True), or None if mask is None/empty
     """
     if mask is None:
         return None
     
     try:
-        # Flatten the mask and encode as base64
-        # The mask is already uint8 (0 or 1), so we can directly encode it
+        # Flatten the mask and encode
         mask_bytes = mask.tobytes()
+        
+        # Compress if requested (significantly reduces size for sparse masks)
+        if compress:
+            mask_bytes = gzip.compress(mask_bytes, compresslevel=1)  # Level 1 for speed
+        
+        # Base64 encode
         mask_encoded = base64.b64encode(mask_bytes).decode('utf-8')
         return mask_encoded
     except Exception as e:
@@ -545,22 +583,22 @@ def initialize_session():
                     if idx < len(bounding_boxes):
                         result_bboxes.append(bounding_boxes[idx])
         
-        # Save analyzed image if enabled
-        if args.save_images:
-            # Check if this is an interactive session (session_id contains "interactive")
-            is_interactive = "interactive" in session_id.lower()
-            save_analyzed_image(
-                frame=frame,
-                session_id=session_id,
-                frame_index=0,
-                obj_ids=initialized_obj_ids,
-                mask_logits=combined_mask_logits,
-                bboxes=result_bboxes if result_bboxes else bounding_boxes,
-                output_dir=args.output_dir,
-                threshold=args.mask_threshold,
-                alpha=args.alpha,
-                is_interactive=is_interactive,
-            )
+        # Image saving disabled - uncomment below to re-enable
+        # if args.save_images:
+        #     # Check if this is an interactive session (session_id contains "interactive")
+        #     is_interactive = "interactive" in session_id.lower()
+        #     save_analyzed_image(
+        #         frame=frame,
+        #         session_id=session_id,
+        #         frame_index=0,
+        #         obj_ids=initialized_obj_ids,
+        #         mask_logits=combined_mask_logits,
+        #         bboxes=result_bboxes if result_bboxes else bounding_boxes,
+        #         output_dir=args.output_dir,
+        #         threshold=args.mask_threshold,
+        #         alpha=args.alpha,
+        #         is_interactive=is_interactive,
+        #     )
         
         # Prepare response
         response_data = {
@@ -576,13 +614,14 @@ def initialize_session():
             binary_masks = mask_logits_to_binary_masks(
                 combined_mask_logits,
                 threshold=args.mask_threshold,
-                frame_shape=(height, width)
+                frame_shape=(height, width),
+                downscale_factor=args.mask_downscale
             )
-            # Encode masks to base64
+            # Encode masks to base64 (with compression by default)
             encoded_masks = []
             for idx, obj_id in enumerate(initialized_obj_ids):
                 if idx < len(binary_masks):
-                    encoded_mask = encode_binary_mask(binary_masks[idx])
+                    encoded_mask = encode_binary_mask(binary_masks[idx], compress=not args.no_mask_compress)
                     encoded_masks.append(encoded_mask)
                 else:
                     encoded_masks.append(None)
@@ -699,7 +738,8 @@ def track_frame():
             binary_masks_list = mask_logits_to_binary_masks(
                 mask_logits,
                 threshold=args.mask_threshold,
-                frame_shape=frame_shape
+                frame_shape=frame_shape,
+                downscale_factor=args.mask_downscale
             )
         
         for original_obj_id in original_object_ids:
@@ -711,7 +751,7 @@ def track_frame():
                     result_object_ids.append(original_obj_id)
                     # Include mask if requested
                     if include_masks and idx < len(binary_masks_list):
-                        encoded_mask = encode_binary_mask(binary_masks_list[idx])
+                        encoded_mask = encode_binary_mask(binary_masks_list[idx], compress=not args.no_mask_compress)
                         result_masks.append(encoded_mask)
                     elif include_masks:
                         result_masks.append(None)
@@ -741,22 +781,22 @@ def track_frame():
             visualization_obj_ids = []
             visualization_mask_logits = None
         
-        # Save analyzed image if enabled
-        if args.save_images:
-            # Check if this is an interactive session (session_id contains "interactive")
-            is_interactive = "interactive" in session_id.lower()
-            save_analyzed_image(
-                frame=frame,
-                session_id=session_id,
-                frame_index=frame_index,
-                obj_ids=visualization_obj_ids,  # Use tracked IDs for visualization
-                mask_logits=visualization_mask_logits,
-                bboxes=[bbox for bbox in result_bboxes if bbox is not None],  # Only non-None bboxes for visualization
-                output_dir=args.output_dir,
-                threshold=args.mask_threshold,
-                alpha=args.alpha,
-                is_interactive=is_interactive,
-            )
+        # Image saving disabled - uncomment below to re-enable
+        # if args.save_images:
+        #     # Check if this is an interactive session (session_id contains "interactive")
+        #     is_interactive = "interactive" in session_id.lower()
+        #     save_analyzed_image(
+        #         frame=frame,
+        #         session_id=session_id,
+        #         frame_index=frame_index,
+        #         obj_ids=visualization_obj_ids,  # Use tracked IDs for visualization
+        #         mask_logits=visualization_mask_logits,
+        #         bboxes=[bbox for bbox in result_bboxes if bbox is not None],  # Only non-None bboxes for visualization
+        #         output_dir=args.output_dir,
+        #         threshold=args.mask_threshold,
+        #         alpha=args.alpha,
+        #         is_interactive=is_interactive,
+        #     )
         
         # Convert None to null for JSON (Flask handles this automatically, but be explicit)
         # Filter out None values or keep them as null - we'll keep them as null to maintain ID consistency
@@ -865,6 +905,124 @@ def cleanup_output_directory(output_dir: str):
         logger.warning(f"Failed to clean up output directory {output_dir}: {e}")
 
 
+def get_network_ips(port: int) -> List[str]:
+    """Get network IP addresses that other devices can use to connect.
+    
+    Returns a list of IP addresses (excluding localhost and WSL bridge IPs).
+    """
+    network_ips = []
+    
+    try:
+        # Get Windows host IP from WSL (if running in WSL)
+        try:
+            with open('/etc/resolv.conf', 'r') as f:
+                for line in f:
+                    if line.startswith('nameserver'):
+                        windows_host_ip = line.split()[1]
+                        # Filter out WSL bridge IPs (172.x.x.x range)
+                        if not windows_host_ip.startswith('172.'):
+                            network_ips.append(windows_host_ip)
+                        break
+        except (FileNotFoundError, IndexError):
+            pass
+        
+        # Get all network interfaces using socket
+        hostname = socket.gethostname()
+        try:
+            # Get IP by hostname
+            ip = socket.gethostbyname(hostname)
+            if ip not in ['127.0.0.1', 'localhost'] and not ip.startswith('172.21.'):
+                if ip not in network_ips:
+                    network_ips.append(ip)
+        except socket.gaierror:
+            pass
+        
+        # Get IPs from all network interfaces
+        try:
+            import netifaces
+            for interface in netifaces.interfaces():
+                addrs = netifaces.ifaddresses(interface)
+                if netifaces.AF_INET in addrs:
+                    for addr_info in addrs[netifaces.AF_INET]:
+                        ip = addr_info.get('addr')
+                        if ip and ip != '127.0.0.1' and not ip.startswith('172.21.'):
+                            if ip not in network_ips:
+                                network_ips.append(ip)
+        except (ImportError, AttributeError):
+            # netifaces not available, try alternative method
+            try:
+                # Try to get IP from socket connection
+                s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                try:
+                    # Connect to a remote address (doesn't actually send data)
+                    s.connect(('8.8.8.8', 80))
+                    ip = s.getsockname()[0]
+                    if ip and ip != '127.0.0.1' and not ip.startswith('172.21.'):
+                        if ip not in network_ips:
+                            network_ips.append(ip)
+                finally:
+                    s.close()
+            except Exception:
+                pass
+        
+        # Try to get Windows network IP via PowerShell (from WSL)
+        try:
+            # Use powershell.exe directly (available in WSL)
+            result = subprocess.run(
+                ['powershell.exe', '-Command', 
+                 "(Get-NetIPAddress -AddressFamily IPv4 | Where-Object {$_.IPAddress -notlike '127.*' -and $_.IPAddress -notlike '169.254.*' -and $_.IPAddress -notlike '172.21.*' -and $_.IPAddress -notlike '100.64.*'} | Select-Object -First 1 -ExpandProperty IPAddress).Trim()"],
+                capture_output=True,
+                text=True,
+                timeout=3
+            )
+            if result.returncode == 0:
+                windows_ip = result.stdout.strip()
+                if windows_ip and windows_ip not in network_ips and len(windows_ip.split('.')) == 4:
+                    network_ips.append(windows_ip)
+        except (subprocess.TimeoutExpired, FileNotFoundError, subprocess.SubprocessError):
+            pass
+        
+    except Exception as e:
+        logger.debug(f"Error detecting network IPs: {e}")
+    
+    return network_ips
+
+
+def log_server_addresses(host: str, port: int):
+    """Log server addresses that clients can use to connect."""
+    logger.info("=" * 60)
+    logger.info("SAM2 Mobile Server - Connection Information")
+    logger.info("=" * 60)
+    
+    # Localhost addresses
+    logger.info(f"Local access:")
+    logger.info(f"  http://127.0.0.1:{port}")
+    logger.info(f"  http://localhost:{port}")
+    
+    # WSL IP (if in WSL)
+    try:
+        wsl_ip = socket.gethostbyname(socket.gethostname())
+        if wsl_ip.startswith('172.21.'):
+            logger.info(f"WSL IP (Windows host only):")
+            logger.info(f"  http://{wsl_ip}:{port}")
+    except Exception:
+        pass
+    
+    # Network IPs (for other devices on same network)
+    network_ips = get_network_ips(port)
+    if network_ips:
+        logger.info(f"Network access (for other devices on same network):")
+        for ip in network_ips:
+            logger.info(f"  http://{ip}:{port}")
+    else:
+        logger.warning("Could not detect network IP. Other devices may not be able to connect.")
+        logger.info("  To find your network IP, run: ipconfig (Windows) or hostname -I (Linux)")
+    
+    logger.info("=" * 60)
+    logger.info("Note: Ensure port forwarding and firewall are configured if needed.")
+    logger.info("=" * 60)
+
+
 def main():
     global args
     args = parse_args()
@@ -878,6 +1036,9 @@ def main():
     
     # Initialize predictor
     initialize_predictor(args)
+    
+    # Log server addresses
+    log_server_addresses(args.host, args.port)
     
     # Start Flask server
     logger.info(f"Starting SAM2 Mobile Server on {args.host}:{args.port}")

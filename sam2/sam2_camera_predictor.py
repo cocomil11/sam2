@@ -75,6 +75,10 @@ class SAM2CameraPredictor(SAM2Base):
         self.condition_state = self._init_state(
             offload_video_to_cpu=False, offload_state_to_cpu=False
         )
+        # Restart the frame counter for the new video. Otherwise frame_idx carries
+        # over from the previous session while num_frames restarts at 1, and
+        # _prepare_memory_conditioned_features never finds past object pointers.
+        self.frame_idx = 0
         img, width, height = self.perpare_data(img, image_size=self.image_size)
         self.condition_state["images"] = [img]
         self.condition_state["num_frames"] = len(self.condition_state["images"])

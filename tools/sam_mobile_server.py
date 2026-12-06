@@ -12,6 +12,7 @@ Usage:
 
 import argparse
 import base64
+import contextlib
 import gzip
 import io
 import json
@@ -51,6 +52,113 @@ args = None  # Global args for access in route handlers
 # Each session initialization resets the predictor state via load_first_frame().
 # This means only one active session is supported at a time.
 # For multiple concurrent sessions, we would need separate predictor instances per session.
+#
+# current_session_id is the session whose state the predictor currently holds.
+# It is read and written only while holding predictor_lock. /track requests for
+# any other session are rejected with 409 instead of running on the wrong state.
+current_session_id: Optional[str] = None
+
+# Number of requests currently waiting to acquire predictor_lock (for logging).
+_lock_waiters = 0
+_lock_waiters_guard = threading.Lock()
+
+# Inference precision, decided once at startup (see configure_precision).
+use_bf16_autocast = False
+
+
+def configure_precision(args) -> None:
+    """Decide whether to run inference under bf16 autocast and log the choice."""
+    global use_bf16_autocast
+    if args.no_autocast:
+        use_bf16_autocast = False
+        reason = "disabled by --no-autocast"
+    elif not args.device.startswith("cuda") or not torch.cuda.is_available():
+        use_bf16_autocast = False
+        reason = "CUDA not available"
+    elif not torch.cuda.is_bf16_supported():
+        use_bf16_autocast = False
+        reason = f"GPU ({torch.cuda.get_device_name()}) does not support bf16"
+    else:
+        use_bf16_autocast = True
+        reason = f"GPU: {torch.cuda.get_device_name()}"
+    precision = "bf16 (torch.autocast)" if use_bf16_autocast else "fp32"
+    logger.info(f"Inference precision: {precision} ({reason})")
+
+
+def inference_context():
+    """Autocast context for one predictor call.
+
+    Autocast state is thread-local, so it must be entered inside each request thread.
+    """
+    if use_bf16_autocast:
+        return torch.autocast(device_type="cuda", dtype=torch.bfloat16)
+    return contextlib.nullcontext()
+
+
+def cuda_sync() -> None:
+    """Wait for queued GPU work so timings measure the real inference time."""
+    if torch.cuda.is_available():
+        torch.cuda.synchronize()
+
+
+def cuda_memory_mb() -> float:
+    if torch.cuda.is_available():
+        return torch.cuda.memory_allocated() / (1024 * 1024)
+    return 0.0
+
+
+@contextlib.contextmanager
+def acquire_predictor_lock():
+    """Acquire predictor_lock; yields (wait_ms, waiters_ahead) for logging.
+
+    waiters_ahead is the number of other requests already waiting when this one arrived.
+    """
+    global _lock_waiters
+    with _lock_waiters_guard:
+        waiters_ahead = _lock_waiters
+        _lock_waiters += 1
+    t0 = time.perf_counter()
+    predictor_lock.acquire()
+    wait_ms = (time.perf_counter() - t0) * 1000
+    with _lock_waiters_guard:
+        _lock_waiters -= 1
+    try:
+        yield wait_ms, waiters_ahead
+    finally:
+        predictor_lock.release()
+
+
+def log_request_metrics(
+    endpoint: str,
+    recv_wall: float,
+    recv_perf: float,
+    session_id: Optional[str],
+    status: int,
+    frame_index: Optional[int] = None,
+    decode_ms: Optional[float] = None,
+    lock_wait_ms: Optional[float] = None,
+    waiters: Optional[int] = None,
+    infer_ms: Optional[float] = None,
+) -> None:
+    """Emit one key=value line per request (easy to grep / parse)."""
+
+    def fmt(v):
+        if v is None:
+            return "-"
+        if isinstance(v, float):
+            return f"{v:.1f}"
+        return str(v)
+
+    total_ms = (time.perf_counter() - recv_perf) * 1000
+    recv_str = datetime.fromtimestamp(recv_wall).strftime("%H:%M:%S.%f")[:-3]
+    logger.info(
+        "METRICS "
+        f"endpoint={endpoint} status={status} recv={recv_str} "
+        f"session={fmt(session_id)} frame_index={fmt(frame_index)} "
+        f"decode_ms={fmt(decode_ms)} lock_wait_ms={fmt(lock_wait_ms)} "
+        f"waiters={fmt(waiters)} infer_ms={fmt(infer_ms)} total_ms={total_ms:.1f} "
+        f"cuda_mem_mb={cuda_memory_mb():.1f}"
+    )
 
 # Fixed BGR color palette for up to eight objects (same as camera_stream_demo.py)
 PALETTE = (
@@ -481,17 +589,31 @@ def initialize_session():
     Note: Currently only one active session is supported at a time.
     Initializing a new session will reset the tracking state.
     """
-    global predictor, session_states
-    
+    global predictor, session_states, current_session_id
+
+    m = {"recv_wall": time.time(), "recv_perf": time.perf_counter(),
+         "session_id": None, "status": 200}
+    try:
+        response, status = _initialize_session(m)
+        m["status"] = status
+        return response, status
+    finally:
+        log_request_metrics("initialize", **m)
+
+
+def _initialize_session(m: Dict):
+    global predictor, session_states, current_session_id
+
     if predictor is None:
         return jsonify({"error": "Predictor not initialized"}), 500
-    
+
     try:
         data = request.get_json()
         if not data:
             return jsonify({"error": "No JSON data provided"}), 400
-        
+
         session_id = data.get("session_id", f"session_{int(time.time())}")
+        m["session_id"] = session_id
         image_data = data.get("image")
         bounding_boxes = data.get("bounding_boxes", [])
         object_ids = data.get("object_ids", None)
@@ -504,18 +626,25 @@ def initialize_session():
             return jsonify({"error": "No bounding boxes provided"}), 400
         
         # Decode image
+        t_decode = time.perf_counter()
         frame = decode_image(image_data)
         height, width = frame.shape[:2]
-        
-        with predictor_lock:
+        m["decode_ms"] = (time.perf_counter() - t_decode) * 1000
+
+        with acquire_predictor_lock() as (lock_wait_ms, waiters), inference_context():
+            m["lock_wait_ms"], m["waiters"] = lock_wait_ms, waiters
+            t_infer = time.perf_counter()
             # Check if this session already exists - if so, reset it first
             if session_id in session_states:
                 logger.warning(f"Session {session_id} already exists. Resetting predictor state for new initialization.")
-            
+
             # Initialize predictor with first frame
             # This resets the predictor state completely (via _init_state())
             # This means only one active session is supported at a time
             predictor.load_first_frame(frame)
+            # From here on the predictor holds this session's state; /track for any
+            # other session_id is rejected as stale.
+            current_session_id = session_id
             
             # Initialize objects with bounding boxes
             # The bounding boxes define what to track in subsequent frames
@@ -548,8 +677,9 @@ def initialize_session():
                 if mask_logits is not None:
                     if mask_logits.dim() == 2:
                         mask_logits = mask_logits.unsqueeze(0)
-                    mask_logits_list.append(mask_logits)
-            
+                    # float32 so .numpy() works even if autocast produced bf16
+                    mask_logits_list.append(mask_logits.float())
+
             # Store session state with original object IDs for consistent ID mapping
             session_states[session_id] = {
                 "initialized": True,
@@ -558,6 +688,9 @@ def initialize_session():
                 "original_object_ids": initialized_obj_ids.copy(),  # Store original IDs for consistent mapping
                 "frame_shape": (height, width),  # Store frame shape for mask encoding
             }
+            m["frame_index"] = 0
+            cuda_sync()
+            m["infer_ms"] = (time.perf_counter() - t_infer) * 1000
         
         # Extract bounding boxes from masks for response
         result_bboxes = []
@@ -626,9 +759,9 @@ def initialize_session():
                 else:
                     encoded_masks.append(None)
             response_data["masks"] = encoded_masks
-        
-        return jsonify(response_data)
-    
+
+        return jsonify(response_data), 200
+
     except Exception as e:
         logger.error(f"Error initializing session: {e}", exc_info=True)
         return jsonify({"error": str(e)}), 500
@@ -671,48 +804,83 @@ def track_frame():
     2. Convert bytes to numpy array: np.frombuffer(mask_bytes, dtype=np.uint8)
     3. Reshape to (height, width) using frame_shape
     """
+    m = {"recv_wall": time.time(), "recv_perf": time.perf_counter(),
+         "session_id": None, "status": 200}
+    try:
+        response, status = _track_frame(m)
+        m["status"] = status
+        return response, status
+    finally:
+        log_request_metrics("track", **m)
+
+
+def stale_session_response():
+    return jsonify({"success": False, "error": "stale session"}), 409
+
+
+def _track_frame(m: Dict):
     global predictor, session_states
-    
+
     if predictor is None:
         return jsonify({"error": "Predictor not initialized"}), 500
-    
+
     try:
         data = request.get_json()
         if not data:
             return jsonify({"error": "No JSON data provided"}), 400
-        
+
         session_id = data.get("session_id")
         image_data = data.get("image")
         include_masks = data.get("include_masks", False)
-        
+        m["session_id"] = session_id
+
         if not session_id:
             return jsonify({"error": "No session_id provided"}), 400
-        
+
         if not image_data:
             return jsonify({"error": "No image data provided"}), 400
-        
+
         # Check if session exists
         if session_id not in session_states:
             return jsonify({"error": f"Session {session_id} not found. Please initialize first."}), 404
-        
+
+        # The predictor only holds the state of the most recently initialized session.
+        # Reject other sessions before decoding (unlocked read; re-checked under the lock).
+        if session_id != current_session_id:
+            return stale_session_response()
+
         # Decode image
+        t_decode = time.perf_counter()
         frame = decode_image(image_data)
         height, width = frame.shape[:2]
-        
+        m["decode_ms"] = (time.perf_counter() - t_decode) * 1000
+
         # Get original object IDs and frame shape from session state
         session_state = session_states[session_id]
         original_object_ids = session_state.get("original_object_ids", [])
         frame_shape = session_state.get("frame_shape", (height, width))
-        
-        with predictor_lock:
+
+        with acquire_predictor_lock() as (lock_wait_ms, waiters), inference_context():
+            m["lock_wait_ms"], m["waiters"] = lock_wait_ms, waiters
+            # A newer /initialize (or /reset) may have run while this request waited.
+            if session_id != current_session_id:
+                return stale_session_response()
+
+            t_infer = time.perf_counter()
             # Track objects in the new frame
             # The predictor maintains internal state (memory) from previous frames
             # and uses it to track the objects defined during initialization
             tracked_obj_ids, mask_logits = predictor.track(frame)
-            
+            if mask_logits is not None:
+                # float32 so .numpy() works even if autocast produced bf16
+                mask_logits = mask_logits.float()
+            cuda_sync()
+            m["infer_ms"] = (time.perf_counter() - t_infer) * 1000
+
             # Update session state
             session_states[session_id]["frame_count"] += 1
             frame_index = session_states[session_id]["frame_count"]
+            m["frame_index"] = frame_index
         
         # Map tracked object IDs back to original IDs to maintain consistency
         # Create a mapping from tracked IDs to their indices in the mask_logits
@@ -815,8 +983,8 @@ def track_frame():
         # Include masks if requested
         if include_masks:
             response_data["masks"] = result_masks  # null for lost objects, base64 string for tracked objects
-        
-        return jsonify(response_data)
+
+        return jsonify(response_data), 200
     
     except Exception as e:
         logger.error(f"Error tracking frame: {e}", exc_info=True)
@@ -833,21 +1001,25 @@ def reset_session():
         "session_id": "unique_session_id"
     }
     """
-    global predictor, session_states
-    
+    global predictor, session_states, current_session_id
+
     try:
         data = request.get_json()
         if not data:
             return jsonify({"error": "No JSON data provided"}), 400
-        
+
         session_id = data.get("session_id")
         if not session_id:
             return jsonify({"error": "No session_id provided"}), 400
-        
+
         with predictor_lock:
-            if predictor is not None:
-                predictor.reset_state()
-            
+            # Only clear the predictor if it holds this session's state; resetting a
+            # stale session must not wipe the session that is currently tracking.
+            if session_id == current_session_id:
+                if predictor is not None:
+                    predictor.reset_state()
+                current_session_id = None
+
             if session_id in session_states:
                 del session_states[session_id]
         
@@ -1036,6 +1208,7 @@ def main():
     
     # Initialize predictor
     initialize_predictor(args)
+    configure_precision(args)
     
     # Log server addresses
     log_server_addresses(args.host, args.port)
